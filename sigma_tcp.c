@@ -152,7 +152,7 @@ enum STATE_ENUM { FSM_IDLE, \
 	FSM_FLUSH, \
 	FSM_STOP, FSM_ERR };
 
-#define MAX_BUF_SIZE 2048
+#define MAX_BUF_SIZE (512 * 1024)
 
 uint16_t u8to16( uint8_t *u8)
 {
@@ -178,12 +178,50 @@ void u32to8( uint8_t *u8, uint32_t u32)
 	u8[3] = (u32>>0) & 0xff;
 }
 
+/* i2c-dev limits a single read()/write() to 8192 bytes. Large SigmaStudio blocks
+ * (the EEPROM self-boot writer sends ~12.5 KB) are split into chunks, advancing the
+ * address in words: memory < 0xF000 is 4 bytes/word, registers >= 0xF000 are 2 bytes/word. */
+#define IO_CHUNK 4096
+
+static unsigned int word_bytes(unsigned int addr)
+{
+	return addr >= 0xF000 ? 2 : 4;
+}
+
+static int chunked_write(unsigned int addr, unsigned int len, uint8_t *data)
+{
+	unsigned int done = 0, ws = word_bytes(addr);
+	int ret;
+	while (done < len) {
+		unsigned int n = len - done;
+		if (n > IO_CHUNK) n = IO_CHUNK;
+		ret = backend_ops->write(addr + done / ws, n, data + done);
+		if (ret < 0) return ret;
+		done += n;
+	}
+	return (int)len;
+}
+
+static int chunked_read(unsigned int addr, unsigned int len, uint8_t *data)
+{
+	unsigned int done = 0, ws = word_bytes(addr);
+	int ret;
+	while (done < len) {
+		unsigned int n = len - done;
+		if (n > IO_CHUNK) n = IO_CHUNK;
+		ret = backend_ops->read(addr + done / ws, n, data + done);
+		if (ret < 0) return ret;
+		done += n;
+	}
+	return (int)len;
+}
+
 static void handle_connection(int fd)
 {
 	enum STATE_ENUM state = FSM_IDLE;
 	int count=0, ret, dispose=0;
 
-	uint8_t buf[MAX_BUF_SIZE];
+	static uint8_t buf[MAX_BUF_SIZE];
 	uint8_t *p = buf;
 	//uint16_t paramPrev = 0; // sometime the paramAddr is 0, that could mean, "use previous one", for large writes
 
@@ -198,9 +236,11 @@ static void handle_connection(int fd)
 					state = FSM_STOP;
 					break;
 				}else if (ret == 0){
+					state = FSM_STOP;
 					break;
 				} else {
 					count += ret;
+					p = buf + count; /* otherwise the next read() overwrites the start of the packet */
 					state = FSM_GOTCHAR;
 				}
 				break;
@@ -215,24 +255,25 @@ static void handle_connection(int fd)
 							printf("start a write transaction\n");
 							state = FSM_CMD_WRITE;
 							break;
-						default:
-							printf("command %x not managed for packet\n", buf[0]);
-							state = FSM_ERR;
+						default: {
+							int i;
+							printf("command %x not managed, dropping %d bytes:", buf[0], count);
+							for (i = 0; i < count && i < 32; i++) printf(" %02x", buf[i]);
+							printf("\n");
+							count = 0; p = buf; dispose = 0;
+							state = FSM_IDLE;
+						}
 					}
 				}
 				break;
 			case FSM_CMD_READ:
-				if (count >= sizeof(struct adauReqHeader_s)) {
+				if (count >= sizeof(struct adauReqHeader_s) &&
+				    count >= (int)u8to32(req->totalLen)) {
 					// got enough info, send a read req
 					state = FSM_I2C_READ;
 					printf("read CMD: got the NET header, need to read %d byte on chip %x at param addr %d\n(0x%04x)\n",
 							u8to32(req->dataLen), req->chipAddr,
 							u8to16(req->paramAddr), u8to16(req->paramAddr) );
-					if (u8to32(req->totalLen) != sizeof(struct adauReqHeader_s)) {
-						printf("read CMD: totalLen is %d when req header shoulb be %d; forcing!!\n",
-							u8to32(req->totalLen), sizeof(struct adauReqHeader_s) );
-						u32to8(req->totalLen, sizeof(struct adauReqHeader_s));
-					}
 				} else
 					state = FSM_IDLE; // WAIT FOR MORE DATA..
 				break;
@@ -240,6 +281,9 @@ static void handle_connection(int fd)
 				if (count >= sizeof(struct adauWriteHeader_s)) {
 					// got enough info, send a read req
 					state = FSM_NET_WAITING_DATA;
+					if (u8to32(regWrite->dataLen) == 0 &&
+					    u8to32(regWrite->totalLen) > sizeof(struct adauWriteHeader_s))
+						u32to8(regWrite->dataLen, u8to32(regWrite->totalLen) - sizeof(struct adauWriteHeader_s));
 #if 0
 					if (u8to16(regWrite->paramAddr)) {
 						paramPrev = u8to16(regWrite->paramAddr);
@@ -257,12 +301,18 @@ static void handle_connection(int fd)
 				} else
 					state = FSM_IDLE;
 				break;
-			case FSM_NET_WAITING_DATA:
-				if (count >= sizeof(struct adauWriteHeader_s) + u8to32(regWrite->dataLen)) { // maybe just regWrite->totalLen?
+			case FSM_NET_WAITING_DATA: {
+				unsigned int need = sizeof(struct adauWriteHeader_s) + u8to32(regWrite->dataLen);
+				if (u8to32(regWrite->totalLen) > need) need = u8to32(regWrite->totalLen);
+				if (need > MAX_BUF_SIZE) {
+					printf("write req too large for buffer: %u bytes\n", need);
+					state = FSM_ERR;
+				} else if ((unsigned int)count >= need) {
 					state = FSM_I2C_WRITE;
 				} else
-					state = FSM_IDLE;
+					state = FSM_IDLE; // WAIT FOR MORE DATA..
 				break;
+			}
 			case FSM_I2C_WRITE:
 				switch(u8to32(regWrite->dataLen)) {
 				case 2:
@@ -281,22 +331,23 @@ static void handle_connection(int fd)
 						u8to16(regWrite->paramAddr),u8to32(regWrite->dataLen) );
 				}
 
-				backend_ops->write(u8to16(regWrite->paramAddr), u8to32(regWrite->dataLen), buf + sizeof(struct adauWriteHeader_s));
-				if ( u8to32(regWrite->dataLen) + sizeof(struct adauWriteHeader_s) == u8to32(regWrite->totalLen) )
+				if (chunked_write(u8to16(regWrite->paramAddr), u8to32(regWrite->dataLen), buf + sizeof(struct adauWriteHeader_s)) < 0)
+					printf("write req: I2C write failed at 0x%04x\n", u8to16(regWrite->paramAddr));
+				dispose = u8to32(regWrite->dataLen) + sizeof(struct adauWriteHeader_s);
+				if (u8to32(regWrite->totalLen) > (unsigned int)dispose)
 					dispose = u8to32(regWrite->totalLen);
-				else
-					printf( "write req: length not matching: %d - %d\n",
-						u8to32(regWrite->dataLen) + sizeof(struct adauWriteHeader_s),
-						u8to32(regWrite->totalLen) );
+				else if (u8to32(regWrite->totalLen) != (unsigned int)dispose)
+					printf( "write req: length not matching: %d - %d (using dataLen)\n",
+						dispose, u8to32(regWrite->totalLen) );
 				state = FSM_FLUSH;
 				break;
 			case FSM_I2C_READ:
 				printf("read I2C addr %x, param %d (0x%04x), data length %d\n", req->chipAddr, u8to16(req->paramAddr),
 						u8to16(req->paramAddr), u8to32(req->dataLen));
 				if (u8to32(req->dataLen) < (MAX_BUF_SIZE- sizeof(struct adauRespHeader_s))) {
-					uint8_t bufResp[MAX_BUF_SIZE];
+					static uint8_t bufResp[MAX_BUF_SIZE];
 					struct adauRespHeader_s *resp = (struct adauRespHeader_s *) bufResp;
-					int respLen = backend_ops->read(u8to16(req->paramAddr), u8to32(req->dataLen), bufResp + sizeof(struct adauRespHeader_s));
+					int respLen = chunked_read(u8to16(req->paramAddr), u8to32(req->dataLen), bufResp + sizeof(struct adauRespHeader_s));
 					switch(u8to32(req->dataLen)) {
 					case 2:
 						printf("returned value: 0x%04x\n", u8to16(bufResp + sizeof(struct adauRespHeader_s)));
@@ -320,12 +371,8 @@ static void handle_connection(int fd)
 					printf("cant manage too large reply! %d bytes", u8to32(req->dataLen));
 
 				}
-				if ( sizeof(struct adauReqHeader_s) == u8to32(req->totalLen) )
-					dispose = u8to32(req->totalLen);
-				else
-					printf( "read req: disposable length not matching: %d - %d\n",
-						sizeof(struct adauWriteHeader_s),
-						u8to32(req->totalLen) );
+				dispose = u8to32(req->totalLen) >= sizeof(struct adauReqHeader_s) ?
+					u8to32(req->totalLen) : sizeof(struct adauReqHeader_s);
 				state = FSM_FLUSH;
 				break;
 			case FSM_FLUSH:
